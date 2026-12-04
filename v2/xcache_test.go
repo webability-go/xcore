@@ -619,3 +619,173 @@ func TestXCacheConcurrentGetSameKey(t *testing.T) {
 		t.Fatalf("expected the single hot entry to survive, got %d", cache.Count())
 	}
 }
+
+// ---------------------------------------------------------------------------
+// v2.5.0 regressions: pile/items consistency, races, per-entry TTL, LRU order
+// ---------------------------------------------------------------------------
+
+// checkCacheInvariant verifies the pile and the items map describe exactly the
+// same set of keys, and that every entry points to its own pile element.
+func checkCacheInvariant(t *testing.T, c *XCache) {
+	t.Helper()
+	c.mutex.RLock()
+	defer c.mutex.RUnlock()
+	if c.pile.Len() != len(c.items) {
+		t.Fatalf("pile has %d keys but items has %d", c.pile.Len(), len(c.items))
+	}
+	seen := map[string]bool{}
+	for e := c.pile.Front(); e != nil; e = e.Next() {
+		k := e.Value.(string)
+		if seen[k] {
+			t.Fatalf("key %q is duplicated in the pile", k)
+		}
+		seen[k] = true
+		x, ok := c.items[k]
+		if !ok {
+			t.Fatalf("ghost key %q in the pile, not in items", k)
+		}
+		if x.elem != e {
+			t.Fatalf("entry %q does not point to its own pile element", k)
+		}
+	}
+}
+
+// Mixed concurrent Set/Get/Del/SetTTL/Clean on a small key space must leave
+// the pile and the items consistent (no ghost or duplicated keys).
+func TestXCacheConcurrentMixedKeepsPileConsistent(t *testing.T) {
+	cache := NewXCache("mixed", 20, 0)
+	const workers = 20
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < 500; i++ {
+				key := fmt.Sprintf("k%d", (w+i)%30)
+				switch i % 5 {
+				case 0:
+					cache.Set(key, i)
+				case 1:
+					cache.Get(key)
+				case 2:
+					cache.Del(key)
+				case 3:
+					cache.SetTTL(key, time.Hour)
+				case 4:
+					if i%50 == 4 {
+						cache.Clean(10)
+					} else {
+						cache.Get(key)
+					}
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	checkCacheInvariant(t, cache)
+}
+
+// An entry found invalid by Get must not delete a newer entry Set for the
+// same key while the (lock-free) Validator was running.
+func TestXCacheGetInvalidDoesNotDeleteReplacedEntry(t *testing.T) {
+	cache := NewXCache("replaced", 0, 0)
+	cache.Set("k", "old")
+	first := true
+	cache.Validator = func(key string, ctime time.Time) bool {
+		if first {
+			first = false
+			// simulates another goroutine replacing the entry meanwhile
+			cache.Set("k", "new")
+			return false
+		}
+		return true
+	}
+	if v, invalid := cache.Get("k"); v != nil || !invalid {
+		t.Fatalf("first Get: expected (nil,true) for the invalid old entry, got (%v,%v)", v, invalid)
+	}
+	if v, invalid := cache.Get("k"); v != "new" || invalid {
+		t.Fatalf("the new entry must survive, got (%v,%v)", v, invalid)
+	}
+	checkCacheInvariant(t, cache)
+}
+
+// Verify must not count nor delete an entry replaced while validating.
+func TestXCacheVerifyDoesNotDeleteReplacedEntry(t *testing.T) {
+	cache := NewXCache("verifyreplaced", 0, 0)
+	cache.Set("k", "old")
+	first := true
+	cache.Validator = func(key string, ctime time.Time) bool {
+		if first {
+			first = false
+			cache.Set("k", "new")
+			return false
+		}
+		return true
+	}
+	if n := cache.Verify(); n != 0 {
+		t.Fatalf("Verify removed %d entries, expected 0 (entry was replaced)", n)
+	}
+	if v, invalid := cache.Get("k"); v != "new" || invalid {
+		t.Fatalf("the new entry must survive Verify, got (%v,%v)", v, invalid)
+	}
+	checkCacheInvariant(t, cache)
+}
+
+// Clean must also remove the entries expired by their own TTL (SetTTL),
+// not only the ones expired by the cache Expire duration.
+func TestXCacheCleanRemovesPerEntryTTL(t *testing.T) {
+	cache := NewXCache("ttlclean", 0, 0)
+	cache.Set("short", 1)
+	cache.Set("long", 2)
+	cache.SetTTL("short", time.Millisecond)
+	time.Sleep(10 * time.Millisecond)
+	if n := cache.Clean(0); n != 1 {
+		t.Fatalf("Clean(0) removed %d, expected 1 (the TTL-expired entry)", n)
+	}
+	if cache.Count() != 1 {
+		t.Fatalf("expected 1 entry left, got %d", cache.Count())
+	}
+	if v, _ := cache.Get("long"); v != 2 {
+		t.Fatalf("the entry without TTL must survive, got %v", v)
+	}
+	checkCacheInvariant(t, cache)
+}
+
+// Get moves the entry to the end of the pile: on overflow, the least recently
+// read entry is removed, not the one just read.
+func TestXCacheLRUOrderOnOverflow(t *testing.T) {
+	cache := NewXCache("lru", 10, 0)
+	for i := 0; i < 10; i++ {
+		cache.Set(fmt.Sprintf("k%d", i), i)
+	}
+	cache.Get("k0") // k0 becomes the most recently read
+	cache.Set("k10", 10)
+	if _, invalid := cache.Get("k0"); invalid {
+		t.Fatalf("k0 was invalidated")
+	}
+	if v, _ := cache.Get("k0"); v != 0 {
+		t.Fatalf("k0 (recently read) must survive the clean")
+	}
+	if v, invalid := cache.Get("k1"); v != nil || invalid {
+		t.Fatalf("k1 (least recently read) must have been removed, got (%v,%v)", v, invalid)
+	}
+	checkCacheInvariant(t, cache)
+}
+
+// An XCache created without NewXCache must work (lazy init) instead of panicking.
+func TestXCacheZeroValue(t *testing.T) {
+	var cache XCache
+	if v, invalid := cache.Get("a"); v != nil || invalid {
+		t.Fatalf("Get on empty zero cache: (%v,%v)", v, invalid)
+	}
+	cache.Del("a")
+	cache.SetTTL("a", time.Second)
+	cache.Set("a", 1)
+	if v, _ := cache.Get("a"); v != 1 {
+		t.Fatalf("zero cache Set/Get: got %v", v)
+	}
+	if n := cache.Clean(100); n != 1 {
+		t.Fatalf("zero cache Clean(100): removed %d", n)
+	}
+	checkCacheInvariant(t, &cache)
+}

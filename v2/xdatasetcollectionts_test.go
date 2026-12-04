@@ -189,12 +189,16 @@ func TestXDatasetCollectionTS_GetDataBool(t *testing.T) {
 	}
 }
 
+// Since v2.5.0 GetDataBool converts with the same rules as XDataset.GetBool:
+// an existing non-nil value of another type is true.
 func TestXDatasetCollectionTS_GetDataBool_WrongType(t *testing.T) {
 	dc := &XDatasetCollectionTS{}
 	dc.Push(newDS("b", "notabool"))
-	_, ok := dc.GetDataBool("b")
-	if ok {
-		t.Fatal("expected false for non-bool value")
+	v, ok := dc.GetDataBool("b")
+	ds := newDS("b", "notabool")
+	wv, wok := ds.GetBool("b")
+	if v != wv || ok != wok {
+		t.Fatalf("GetDataBool=(%v,%v), XDataset.GetBool=(%v,%v): must match", v, ok, wv, wok)
 	}
 }
 

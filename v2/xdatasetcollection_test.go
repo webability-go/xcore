@@ -176,12 +176,16 @@ func TestXDatasetCollection_GetDataBool(t *testing.T) {
 	}
 }
 
+// Since v2.5.0 GetDataBool converts with the same rules as XDataset.GetBool:
+// an existing non-nil value of another type is true.
 func TestXDatasetCollection_GetDataBool_WrongType(t *testing.T) {
 	c := &XDatasetCollection{}
 	c.Push(newDS("b", "notabool"))
-	_, ok := c.GetDataBool("b")
-	if ok {
-		t.Fatal("expected false for non-bool value")
+	v, ok := c.GetDataBool("b")
+	ds := newDS("b", "notabool")
+	wv, wok := ds.GetBool("b")
+	if v != wv || ok != wok {
+		t.Fatalf("GetDataBool=(%v,%v), XDataset.GetBool=(%v,%v): must match", v, ok, wv, wok)
 	}
 }
 
@@ -311,5 +315,56 @@ func TestXDatasetCollection_Interleaved(t *testing.T) {
 
 	if c.Count() != 1 {
 		t.Fatalf("expected 1 remaining, got %d", c.Count())
+	}
+}
+
+// ---------------------------------------------------------------------------
+// v2.5.0: collections convert values exactly like XDataset (shared converters)
+// ---------------------------------------------------------------------------
+
+func TestCollectionsConvertLikeXDataset(t *testing.T) {
+	now := time.Now()
+	values := []interface{}{
+		true, false, int(3), int8(-4), int16(5), int32(0), int64(1 << 40),
+		uint(7), uint8(8), uint16(0), uint32(10), uint64(11),
+		float32(2.5), float64(-3.75), now, time.Time{}, "text", nil, []string{"a"},
+	}
+	for _, val := range values {
+		ds := newDS("v", val)
+		wb, wbok := ds.GetBool("v")
+		wi, wiok := ds.GetInt("v")
+		wf, wfok := ds.GetFloat("v")
+
+		c := &XDatasetCollection{}
+		c.Push(newDS("v", val))
+		cts := &XDatasetCollectionTS{}
+		cts.Push(newDS("v", val))
+		for name, col := range map[string]XDatasetCollectionDef{"XDatasetCollection": c, "XDatasetCollectionTS": cts} {
+			if b, ok := col.GetDataBool("v"); b != wb || ok != wbok {
+				t.Errorf("%s.GetDataBool(%T %v)=(%v,%v), XDataset.GetBool=(%v,%v)", name, val, val, b, ok, wb, wbok)
+			}
+			if i, ok := col.GetDataInt("v"); i != wi || ok != wiok {
+				t.Errorf("%s.GetDataInt(%T %v)=(%v,%v), XDataset.GetInt=(%v,%v)", name, val, val, i, ok, wi, wiok)
+			}
+			if f, ok := col.GetDataFloat("v"); f != wf || ok != wfok {
+				t.Errorf("%s.GetDataFloat(%T %v)=(%v,%v), XDataset.GetFloat=(%v,%v)", name, val, val, f, ok, wf, wfok)
+			}
+		}
+	}
+	// spot checks of the conversion rules themselves
+	if i, ok := newDS("v", int64(42)).GetInt("v"); i != 42 || !ok {
+		t.Errorf("int64 -> int: (%v,%v)", i, ok)
+	}
+	if _, ok := newDS("v", "42").GetInt("v"); ok {
+		t.Errorf("a string must not convert to int")
+	}
+	if b, ok := newDS("v", 0.0).GetBool("v"); b || !ok {
+		t.Errorf("0.0 -> bool must be (false,true), got (%v,%v)", b, ok)
+	}
+	// missing key: not found everywhere
+	c := &XDatasetCollection{}
+	c.Push(newDS("other", 1))
+	if _, ok := c.GetDataInt("v"); ok {
+		t.Errorf("missing key must return ok=false")
 	}
 }

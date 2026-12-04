@@ -27,6 +27,18 @@ type XLanguage struct {
 	mutex    sync.RWMutex
 }
 
+// mInit initializes the internal maps if the XLanguage has been created without
+// a NewXLanguage* constructor (var l XLanguage, &XLanguage{}), so writing into it
+// does not panic on a nil map. No lock into this func: the caller must hold the write lock.
+func (l *XLanguage) mInit() {
+	if l.entries == nil {
+		l.entries = make(map[string]string)
+	}
+	if l.status == nil {
+		l.status = make(map[string]string)
+	}
+}
+
 // NewXLanguage will create an empty Language structure with a name and a language
 func NewXLanguage(name string, lang language.Tag) *XLanguage {
 	return &XLanguage{Name: name, Language: lang, entries: make(map[string]string), status: make(map[string]string)}
@@ -80,7 +92,9 @@ func NewXLanguageFromString(data string) (*XLanguage, error) {
 	return l, nil
 }
 
-// LoadXMLFile will Load a language from an XML file and replace the content of the XLanguage structure with the new data
+// LoadXMLFile will Load a language from an XML file into the XLanguage structure.
+// Name and Language are replaced; entries of the file are added or overwritten, and
+// existing entries not present in the file are kept (it is a merge, not a full replace).
 //
 //	Returns nil if there is an error
 func (l *XLanguage) LoadXMLFile(file string) error {
@@ -100,7 +114,9 @@ func (l *XLanguage) LoadXMLFile(file string) error {
 	return l.LoadXMLString(string(data))
 }
 
-// LoadXMLString will Load a language from an XML string and replace the content of the XLanguage structure with the new data
+// LoadXMLString will Load a language from an XML string into the XLanguage structure.
+// Name and Language are replaced; entries of the string are added or overwritten, and
+// existing entries not present in the string are kept (it is a merge, not a full replace).
 //
 //	Returns nil if there is an error
 func (l *XLanguage) LoadXMLString(data string) error {
@@ -122,10 +138,10 @@ func (l *XLanguage) LoadXMLString(data string) error {
 		Entries  []xentry `xml:"entry"`
 	}
 
-	// 2.6: use an explicit Decoder with Strict = true (rejects malformed XML)
+	// 2.6: xml.NewDecoder is strict by default (rejects malformed XML), and
+	// encoding/xml limits the nesting depth by itself (no custom limit needed).
 	temp := &xlang{}
 	decoder := xml.NewDecoder(strings.NewReader(data))
-	decoder.Strict = true
 	if err := decoder.Decode(temp); err != nil {
 		return err
 	}
@@ -140,6 +156,7 @@ func (l *XLanguage) LoadXMLString(data string) error {
 	// 2.1: protect Name, Language and all entry writes under a single Lock
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
+	l.mInit()
 	l.Name = temp.Name
 	l.Language = lang
 	for _, e := range temp.Entries {
@@ -149,7 +166,9 @@ func (l *XLanguage) LoadXMLString(data string) error {
 	return nil
 }
 
-// LoadFile will Load a language from a file and replace the content of the XLanguage structure with the new data
+// LoadFile will Load a language from a key=value text file into the XLanguage structure.
+// Entries of the file are added or overwritten, existing entries not present in the file
+// are kept (it is a merge, not a full replace). Name and Language are not modified.
 //
 //	Returns nil if there is an error
 func (l *XLanguage) LoadFile(file string) error {
@@ -175,7 +194,9 @@ func (l *XLanguage) LoadFile(file string) error {
 	return l.LoadString(string(data))
 }
 
-// LoadString will Load a language from a string and replace the content of the XLanguage structure with the new data
+// LoadString will Load a language from a key=value text string into the XLanguage structure.
+// Entries of the string are added or overwritten, existing entries not present in the string
+// are kept (it is a merge, not a full replace). Name and Language are not modified.
 //
 //	Returns nil if there is an error
 func (l *XLanguage) LoadString(data string) error {
@@ -211,6 +232,7 @@ func (l *XLanguage) LoadString(data string) error {
 	// Single lock for the entire update
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
+	l.mInit()
 	for k, v := range local {
 		l.entries[k] = v
 	}
@@ -253,6 +275,7 @@ func (l *XLanguage) GetLanguage() language.Tag {
 func (l *XLanguage) Set(entry string, value string) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
+	l.mInit()
 	l.entries[entry] = value
 }
 
@@ -271,6 +294,7 @@ func (l *XLanguage) Get(entry string) string {
 func (l *XLanguage) SetStatus(entry string, value string) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
+	l.mInit()
 	l.status[entry] = value
 }
 
@@ -308,7 +332,19 @@ func (l *XLanguage) GetEntries() map[string]string {
 // All attribute values and text content are properly escaped via encoding/xml,
 // preventing XML injection even when keys, statuses, or values contain
 // special characters such as ", <, >, & or the CDATA terminator ]]>.
+//
+// If the XML cannot be generated, the error is written to the standard log and an
+// empty string is returned. Use GetXMLSafe to get the error back.
 func (l *XLanguage) GetXML() string {
+	data, err := l.GetXMLSafe()
+	if err != nil {
+		log.Printf("xcore.XLanguage.GetXML: %v", err)
+	}
+	return data
+}
+
+// GetXMLSafe is GetXML returning the marshaling error instead of logging it.
+func (l *XLanguage) GetXMLSafe() (string, error) {
 	// 2.3: use struct-based marshaling so encoding/xml handles all escaping
 	type xentry struct {
 		ID     string `xml:"id,attr"`
@@ -344,9 +380,9 @@ func (l *XLanguage) GetXML() string {
 	}
 	data, err := xml.MarshalIndent(doc, "", "  ")
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("xcore.XLanguage.GetXMLSafe: %w", err)
 	}
-	return xml.Header + string(data)
+	return xml.Header + string(data), nil
 }
 
 // String will transform the XLanguage into a readable string for humans

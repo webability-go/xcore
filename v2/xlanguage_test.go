@@ -283,9 +283,13 @@ func TestXLanguageInvalidLanguageTag(t *testing.T) {
   <entry id="hello">world</entry>
 </language>`
 
+	logbuf := captureLog(t)
 	l, err := NewXLanguageFromXMLString(xmldata)
 	if err != nil {
 		t.Fatalf("unexpected error with invalid language tag: %v", err)
+	}
+	if !strings.Contains(logbuf.String(), `invalid language tag "zz-INVALID-TAG"`) {
+		t.Errorf("invalid language tag was not logged, log=%q", logbuf.String())
 	}
 	// Should fall back to language.Und and still load entries
 	if got := l.Get("hello"); got != "world" {
@@ -637,5 +641,68 @@ func TestXLanguageEmptyGet(t *testing.T) {
 	l := NewXLanguage("test", language.English)
 	if got := l.Get("nonexistent"); got != "" {
 		t.Errorf("Get(nonexistent) = %q, want ''", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// v2.5.0: an XLanguage created without a constructor must not panic on writes
+// ---------------------------------------------------------------------------
+
+func TestXLanguageZeroValue(t *testing.T) {
+	steps := []struct {
+		name string
+		fn   func(l *XLanguage) error
+	}{
+		{"Set", func(l *XLanguage) error { l.Set("a", "A"); return nil }},
+		{"SetStatus", func(l *XLanguage) error { l.SetStatus("a", "ok"); return nil }},
+		{"LoadString", func(l *XLanguage) error { return l.LoadString("b=B\n") }},
+		{"LoadXMLString", func(l *XLanguage) error {
+			return l.LoadXMLString(`<?xml version="1.0" encoding="UTF-8"?><language id="z" lang="es"><entry id="c">C</entry></language>`)
+		}},
+	}
+	for _, st := range steps {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("%s on a zero-value XLanguage panicked: %v", st.name, r)
+				}
+			}()
+			var l XLanguage
+			if err := st.fn(&l); err != nil {
+				t.Errorf("%s on a zero-value XLanguage: %v", st.name, err)
+			}
+		}()
+	}
+
+	// all together on the same zero-value structure
+	l := &XLanguage{}
+	if l.Get("a") != "" || l.GetStatus("a") != "" || len(l.GetEntries()) != 0 {
+		t.Fatalf("reads on an empty zero-value XLanguage must return empty values")
+	}
+	l.Set("a", "A")
+	l.SetStatus("a", "ok")
+	if err := l.LoadString("b=B\n"); err != nil {
+		t.Fatalf("LoadString: %v", err)
+	}
+	if l.Get("a") != "A" || l.GetStatus("a") != "ok" || l.Get("b") != "B" {
+		t.Fatalf("zero-value XLanguage lost data: %v", l)
+	}
+	l.Del("a")
+	if l.Get("a") != "" {
+		t.Fatalf("Del on zero-value XLanguage did not delete")
+	}
+}
+
+// TestXLanguageGetXMLSafe checks that GetXMLSafe returns the same XML as GetXML
+// with no error.
+func TestXLanguageGetXMLSafe(t *testing.T) {
+	l := NewXLanguage("test", language.English)
+	l.Set("k", "v")
+	s, err := l.GetXMLSafe()
+	if err != nil {
+		t.Fatalf("GetXMLSafe: %v", err)
+	}
+	if s == "" || s != l.GetXML() {
+		t.Errorf("GetXMLSafe and GetXML differ:\n%s\n---\n%s", s, l.GetXML())
 	}
 }

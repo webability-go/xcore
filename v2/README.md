@@ -28,6 +28,30 @@ Some improvements to check, later:
 Version Changes Control
 =======================
 
+v2.5.0 - 2026-12-04
+* BEHAVIOR CHANGES (the API is 100% compatible, but check these before upgrading):
+  - xtemplate: ??flag?? with a boolean false value is now a false condition: it renders [flag.false] if defined, else [flag.none], else nothing. Before, it fell back to the TRUE-case template [flag]. A boolean true still uses [flag.true] or [flag]; numbers are unchanged (0 is a value: [flag.0] or [flag]).
+  - xdatasetcollection / xdatasetcollectionts: GetDataBool, GetDataInt and GetDataFloat now convert the value with the same rules as XDataset.GetBool / GetInt / GetFloat (before they only accepted the exact type and returned false otherwise). For instance a float64 read with GetDataInt now returns (int(f), true) instead of (0, false), and an existing non-nil string read with GetDataBool returns (true, true).
+  - xtemplate: ExecuteSafe now returns an error when the sub-template nesting goes deeper than 64 levels (recursive or mutually-referencing templates). The (partial) output is the same as before; only the error is new.
+* Errors are not ignored anymore:
+  - xtemplate: Execute writes to the standard log any error reported by ExecuteSafe (uncompiled template, too deep nesting). The returned output is unchanged.
+  - xtemplate: an unknown output filter ({{field|xyz}}) is not a compile error (existing templates keep loading and the value is still injected raw), but it is now reported in the standard log once, when the template is loaded.
+  - xlanguage: new GetXMLSafe() returns the XML and the marshaling error; GetXML() now logs that error instead of discarding it.
+* Fixes:
+  - xtemplate: Execute(nil) with &&field:prefix&& or &&template:field&& references no longer panics.
+  - xtemplate: @@ loops do not write .counter into the caller's data anymore (it is injected as an overlay level), so the same data can be executed concurrently without a "concurrent map writes" fatal error.
+  - xtemplate: the |js filter now really escapes U+2028 and U+2029 as \u2028 and \u2029 (they were written unescaped).
+  - xtemplate: the metalanguage regexp is compiled once for the package, and compile() parses the template in a single pass.
+  - xcache: rewritten as a real LRU (container/list): the pile is always consistent with the items, Get moves the entry to the most recent position, a Get or Verify with an invalid Validator no longer deletes an entry that was replaced meanwhile, the cleaning also removes entries expired by their own TTL, and the zero value XCache{} is usable.
+  - xlanguage: the zero value XLanguage{} is usable (Set, SetStatus, LoadString and LoadXMLString initialize the maps); Load* documented as a merge, not a full replace.
+  - xcore: ??order?? documentation fixed (data level, [id].array, 2-parameter form, boolean false).
+- New regression tests for all the above; coverage 97.2%.
+
+v2.4.1 - 2026-08-22
+- xtemplate: fixed a real bug in the ??field:template?? conditional element — when no [template].none subtemplate was defined, it silently fell back to rendering the TRUE-case template regardless of the field's actual value (`if tmp == nil { tmp = subt }`), making the condition inert. Now an absent .none correctly renders nothing, matching the documented behavior. Any existing template relying (knowingly or not) on this fallback to always show its ??field:template?? content must now define an explicit [template].none.
+- xtemplate: corrected doc comment for ??order?? with 2 parameters — the second parameter names the subtemplate to call, it does NOT change the data level (that line was copy-pasted from the && reference element and never matched the real behavior).
+- xtemplate: added TestMetaConditionFalseNoNoneTemplate regression test covering the fixed scenario.
+
 v2.4.0 - 2026-05-20
 - Minimum Go version is now 1.20
 * Security audit and enhance race, locks and security problems
@@ -43,7 +67,7 @@ v2.4.0 - 2026-05-20
 - xlanguage/XML generation will encode tags and attributes as they should be, always
 - xlanguage/LoadString will lock the object only once, not for every value
 - xlanguage/Load will accept only files < 10MB for memory security (big limit for text files you should not have problems)
-- xlanguage/Load will check xml deep limits for security too
+- xlanguage/Load will check xml deep limits for security too (clarified in v2.5.0: there is no custom limit in xcore; the protection is the nesting depth limit built into Go's encoding/xml)
 - xlanguage/io used instead of ioutil (deprecated)
 - xlanguage/Load will defer file close
 - xdataset: that path a>b>c now works even if the variables are not subsets (return nil)
