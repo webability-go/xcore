@@ -1,7 +1,9 @@
 package xcore
 
 import (
+	"bytes"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -334,6 +336,26 @@ func TestMetaConditionFalse(t *testing.T) {
 	}
 }
 
+func TestMetaConditionFalseNoNoneTemplate(t *testing.T) {
+	// Regression test for the REAL bug (fixed 2026-08-22): when the
+	// template author never defines a .none subtemplate at all, the
+	// condition must render NOTHING for the false case — it must NOT fall
+	// back to rendering the TRUE-case subtemplate. The old code did
+	// `if tmp == nil { tmp = subt }`, which meant ??field:template?? was
+	// unconditionally rendering "template"'s content regardless of field's
+	// value whenever no ".none" existed, silently making the condition
+	// inert. This exact shape (no .none defined) is what shipped a
+	// "structure locked" banner on an UNLOCKED structure in production
+	// (Synoikia, consola/edificios/administrar/administrar.template).
+	tmpl, _ := NewXTemplateFromString(`??locked:lockednote??
+[[lockednote]]LOCKED BANNER[[]]`)
+	data := XDataset{} // locked absent — never set when the structure is unlocked
+	got := tmpl.Execute(&data)
+	if strings.Contains(got, "LOCKED BANNER") {
+		t.Errorf("condition false, no .none defined: must render nothing, got %q", got)
+	}
+}
+
 func TestMetaConditionNoneTemplateFix(t *testing.T) {
 	// Regression test for the original bug where .none template was found
 	// but subt was used instead of tmp. Verify .none IS executed when present.
@@ -516,6 +538,8 @@ func TestEscapeJS(t *testing.T) {
 		{"<", `\x3C`},
 		{">", `\x3E`},
 		{"&", `\x26`},
+		{"a\u2028b", `a\u2028b`},
+		{"a\u2029b", `a\u2029b`},
 		{"hello", "hello"},
 	}
 	for _, tc := range cases {
@@ -551,10 +575,26 @@ func TestExecuteSafeNilRoot(t *testing.T) {
 
 func TestExecuteNilRootReturnsEmpty(t *testing.T) {
 	// Execute (backward compat) returns "" when Root is nil, not an error string
+	logbuf := captureLog(t)
 	tmpl := &XTemplate{}
 	if got := tmpl.Execute(&XDataset{}); got != "" {
 		t.Errorf("Execute with nil Root: got %q, want ''", got)
 	}
+	if !strings.Contains(logbuf.String(), "has not been compiled") {
+		t.Errorf("uncompiled-template error was not logged, log=%q", logbuf.String())
+	}
+}
+
+// captureLog redirects the standard log to a buffer for the rest of the test
+// (restored by t.Cleanup), so tests that trigger logged errors on purpose keep
+// the `go test` output clean and can check that the error was really logged.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	return &buf
 }
 
 // ---------------------------------------------------------------------------
@@ -573,9 +613,17 @@ func TestRecursionDepthLimit(t *testing.T) {
 	}
 	// sub70 is not defined, so recursion stops there regardless
 	// The important thing is it doesn't crash/hang
+	logbuf := captureLog(t)
 	got := root.Execute(&XDataset{})
 	if !strings.HasPrefix(got, "start") {
 		t.Errorf("depth limit: output doesn't start with 'start': %q", got)
+	}
+	if !strings.Contains(logbuf.String(), "nesting deeper than") {
+		t.Errorf("depth error was not logged, log=%q", logbuf.String())
+	}
+	// unnamed templates: the message has no empty `at template ""` part
+	if strings.Contains(logbuf.String(), `at template ""`) {
+		t.Errorf("empty template name in the message, log=%q", logbuf.String())
 	}
 }
 
@@ -586,6 +634,7 @@ func TestSelfReferencingTemplate(t *testing.T) {
 	root.AddTemplate("self", self)
 	self.Father = root // create the cycle: self can find itself via Father
 	// Must return within the test timeout (depth limit kicks in)
+	logbuf := captureLog(t)
 	done := make(chan struct{})
 	go func() {
 		root.Execute(&XDataset{})
@@ -594,6 +643,22 @@ func TestSelfReferencingTemplate(t *testing.T) {
 	select {
 	case <-done:
 		// ok
+	}
+	if !strings.Contains(logbuf.String(), "nesting deeper than") {
+		t.Errorf("depth error was not logged, log=%q", logbuf.String())
+	}
+}
+
+// TestDepthErrorNamesTemplate checks that the depth error names the template
+// when it has a name (sub-templates compiled from [[name]] blocks).
+func TestDepthErrorNamesTemplate(t *testing.T) {
+	tmpl, err := NewXTemplateFromString("&&loop&&[[loop]]x&&loop&&[[]]")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = tmpl.ExecuteSafe(&XDataset{})
+	if err == nil || !strings.Contains(err.Error(), `at template "loop"`) {
+		t.Errorf("expected the depth error to name template \"loop\", got %v", err)
 	}
 }
 
@@ -1007,5 +1072,244 @@ func TestNewXTemplateFromFile(t *testing.T) {
 	want := "\nLet's put your name here: Fred<br />\nAnd lets put your hobbies here:<br />\nI love Football<br />\nI love Ping-pong<br />\nI love Swimming<br />\nI love Videogames<br />\n\n"
 	if got := tmpl.Execute(&data); got != want {
 		t.Errorf("TestNewXTemplateFromFile:\ngot:  %q\nwant: %q", got, want)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// v2.5.0 regressions: Execute(nil) with references, .counter without mutation
+// ---------------------------------------------------------------------------
+
+// Execute(nil) must not panic on && references that read data.
+func TestExecuteNilWithDataReferences(t *testing.T) {
+	cases := []struct{ name, tpl, want string }{
+		{"&&template:field&&", "A&&tpl:sub&&B[[tpl]]x[[]]", "AxB"},
+		{"&&:field:prefix&&", "A&&:field:pre&&B[[pre]]p[[]][[preyes]]y[[]]", "ApB"},
+	}
+	for _, tc := range cases {
+		tmpl, err := NewXTemplateFromString(tc.tpl)
+		if err != nil {
+			t.Fatalf("%s: compile: %v", tc.name, err)
+		}
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("%s: Execute(nil) panicked: %v", tc.name, r)
+				}
+			}()
+			if got := tmpl.Execute(nil); got != tc.want {
+				t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+			}
+		}()
+	}
+}
+
+// @@loop@@ must expose {{.counter}} without writing it into the caller's data.
+func TestMetaRangeCounterDoesNotMutateData(t *testing.T) {
+	tmpl, _ := NewXTemplateFromString(`@@items:item@@[[item]]{{.counter}}.{{name}} [[]]`)
+	a := &XDataset{"name": "a"}
+	b := &XDataset{"name": "b"}
+	data := XDataset{"items": &XDatasetCollection{a, b}}
+	if got := tmpl.Execute(&data); got != "1.a 2.b " {
+		t.Fatalf("counter output: got %q", got)
+	}
+	for _, ds := range []*XDataset{a, b} {
+		if _, ok := (*ds)[".counter"]; ok {
+			t.Errorf("caller data was mutated: %v", ds)
+		}
+	}
+}
+
+// The same (shared, e.g. cached) data executed concurrently must not race:
+// before v2.5.0, @@loop@@ wrote .counter into the shared elements and could
+// crash the process with "concurrent map writes".
+func TestConcurrentExecuteSharedData(t *testing.T) {
+	tmpl, _ := NewXTemplateFromString(`@@items:item@@[[item]]{{.counter}}.{{name}} [[]]`)
+	data := XDataset{"items": &XDatasetCollection{
+		&XDataset{"name": "a"}, &XDataset{"name": "b"}, &XDataset{"name": "c"},
+	}}
+	const goroutines = 50
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for i := 0; i < goroutines; i++ {
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				if got := tmpl.Execute(&data); got != "1.a 2.b 3.c " {
+					t.Errorf("shared data Execute: got %q", got)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// The template parser regexp is shared by the whole package (compiled once):
+// compiling templates concurrently must work and give identical results.
+func TestCompileConcurrentSharedCodex(t *testing.T) {
+	src := `%-- c --%A{{x}}##l##&&s&&@@c:s@@??x:s??!!dump!![[s]]{{y|html}}[[]]`
+	ref, err := NewXTemplateFromString(src)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	want := ref.GoString()
+	const goroutines = 50
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for i := 0; i < goroutines; i++ {
+		go func() {
+			defer wg.Done()
+			tmpl, err := NewXTemplateFromString(src)
+			if err != nil {
+				t.Errorf("concurrent compile: %v", err)
+				return
+			}
+			if got := tmpl.GoString(); got != want {
+				t.Errorf("concurrent compile differs:\n got %s\nwant %s", got, want)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// ---------------------------------------------------------------------------
+// v2.5.0: depth-limit error is returned by ExecuteSafe and logged by Execute
+// ---------------------------------------------------------------------------
+
+func buildDeepChain(t *testing.T, n int) *XTemplate {
+	t.Helper()
+	root, err := NewXTemplateFromString("start&&sub0&&end")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < n; i++ {
+		sub, err := NewXTemplateFromString(fmt.Sprintf("[%d]&&sub%d&&", i, i+1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		root.AddTemplate(fmt.Sprintf("sub%d", i), sub)
+	}
+	return root
+}
+
+func TestExecuteSafeDepthLimitReturnsError(t *testing.T) {
+	root := buildDeepChain(t, 70)
+	got, err := root.ExecuteSafe(&XDataset{})
+	if err == nil {
+		t.Fatal("ExecuteSafe on a 70-level chain: expected a depth error, got nil")
+	}
+	if !strings.Contains(err.Error(), "nesting deeper than") {
+		t.Errorf("unexpected error text: %v", err)
+	}
+	// the partial output is still returned
+	if !strings.HasPrefix(got, "start[0][1]") || !strings.HasSuffix(got, "end") {
+		t.Errorf("partial output not kept: %q", got)
+	}
+	// a chain within the limit gives no error
+	if _, err := buildDeepChain(t, 10).ExecuteSafe(&XDataset{}); err != nil {
+		t.Errorf("10-level chain: unexpected error %v", err)
+	}
+	// the nil-data path reports it too
+	if _, err := root.ExecuteSafe(nil); err == nil {
+		t.Error("ExecuteSafe(nil) on a 70-level chain: expected a depth error")
+	}
+}
+
+func TestExecuteLogsErrors(t *testing.T) {
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(prev)
+
+	got := buildDeepChain(t, 70).Execute(&XDataset{})
+	if !strings.HasPrefix(got, "start") {
+		t.Errorf("Execute output: %q", got)
+	}
+	if !strings.Contains(buf.String(), "xcore.XTemplate.Execute:") {
+		t.Errorf("depth error was not logged, log=%q", buf.String())
+	}
+
+	buf.Reset()
+	(&XTemplate{}).Execute(&XDataset{})
+	if !strings.Contains(buf.String(), "has not been compiled") {
+		t.Errorf("uncompiled-template error was not logged, log=%q", buf.String())
+	}
+
+	buf.Reset()
+	tmpl, _ := NewXTemplateFromString("Hello {{name}}")
+	tmpl.Execute(&XDataset{"name": "x"})
+	if buf.Len() != 0 {
+		t.Errorf("a correct execution must not log anything, log=%q", buf.String())
+	}
+}
+
+// ---------------------------------------------------------------------------
+// v2.5.0: ??flag?? with a boolean false is a false condition
+// ---------------------------------------------------------------------------
+
+func TestMetaConditionBoolFalse(t *testing.T) {
+	cases := []struct {
+		name, src string
+		flag      bool
+		want      string
+	}{
+		{"false, only [flag]", "??flag??[[flag]]YES[[]]", false, ""},
+		{"false, [flag.none]", "??flag??[[flag]]YES[[]][[flag.none]]NONE[[]]", false, "NONE"},
+		{"false, [flag.false] wins over .none", "??flag??[[flag]]YES[[]][[flag.none]]NONE[[]][[flag.false]]FALSE[[]]", false, "FALSE"},
+		{"true, only [flag]", "??flag??[[flag]]YES[[]]", true, "YES"},
+		{"true, [flag.true]", "??flag??[[flag]]YES[[]][[flag.true]]TRUE[[]]", true, "TRUE"},
+		{"true with .none defined", "??flag??[[flag]]YES[[]][[flag.none]]NONE[[]]", true, "YES"},
+		{"false, other template id", "??flag:box??[[box]]YES[[]][[box.none]]NONE[[]]", false, "NONE"},
+	}
+	for _, tc := range cases {
+		tmpl, err := NewXTemplateFromString(tc.src)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got := tmpl.Execute(&XDataset{"flag": tc.flag}); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+	// numbers are unchanged: 0 is a value like any other
+	tmpl, _ := NewXTemplateFromString("??n??[[n]]N={{n}}[[]][[n.none]]NONE[[]]")
+	if got := tmpl.Execute(&XDataset{"n": 0}); got != "N=0" {
+		t.Errorf("n=0: got %q, want %q", got, "N=0")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// v2.5.0: unknown output filter is logged at load time (not a compile error)
+// ---------------------------------------------------------------------------
+
+func TestUnknownOutputFilterIsLogged(t *testing.T) {
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(prev)
+
+	// known filters: nothing logged
+	tmpl, err := NewXTemplateFromString("{{a}}{{a|raw}}{{a|html}}{{a|js}}{{a|url}}{{a|urlquery}}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("known filters must not log, log=%q", buf.String())
+	}
+
+	// unknown filter: the template still loads, output unchanged (raw), warning logged once
+	tmpl, err = NewXTemplateFromString("<p>{{name|htm}}</p>")
+	if err != nil {
+		t.Fatalf("unknown filter must not be a compile error: %v", err)
+	}
+	if !strings.Contains(buf.String(), `unknown output filter "htm"`) || !strings.Contains(buf.String(), "{{name|htm}}") {
+		t.Errorf("unknown filter not logged, log=%q", buf.String())
+	}
+	logged := buf.Len()
+	got := tmpl.Execute(&XDataset{"name": "<b>"})
+	if got != "<p><b></p>" {
+		t.Errorf("unknown filter output changed: got %q", got)
+	}
+	if buf.Len() != logged {
+		t.Errorf("the warning must be logged at load time only, not on Execute, log=%q", buf.String())
 	}
 }

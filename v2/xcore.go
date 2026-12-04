@@ -787,7 +787,19 @@
 // This is very userfull to call a sub template for instance when an image or a video is set.
 //
 // When the condition is not met, it will search for the [id].none template.
-// The conditional element does not change the level in the data set.
+// If no [id].none template is defined, NOTHING is rendered for the false
+// case (fixed 2026-08-22: earlier versions of this library incorrectly fell
+// back to rendering the TRUE-case template when [id].none was missing,
+// silently making the condition inert — always define an explicit, even
+// empty, [id].none if you rely on the false case producing no output).
+// A boolean false value is a false condition too (since v2.5.0): the [id].false
+// template is used if it exists, else [id].none, else NOTHING is rendered; it never
+// falls back to the true-case [id] template. A boolean true uses [id].true or [id].
+// Numbers are not conditions: 0 is a value like any other ([id].0 or [id]).
+// The conditional element does not change the level in the data set, EXCEPT when
+// the value of the field is itself a data set (XDatasetDef): then this data set is
+// pushed as a new level while the subtemplate is executed (its fields can be used
+// directly), and the [id].array subtemplate is searched first.
 //
 // 3.4.3.1 When order is a single id (characters a-z0-9.-_), it will make a call to the sub template id with the same field in the data and replace the ??...?? with the corresponding template
 //
@@ -807,7 +819,16 @@
 //	 [[clientpicture.none]]There is no photo<br />[[]]
 //	[[]]
 //
-// 3.4.3.2 When order contains 2 parameters separated by a semicolumn :, then second parameter is used to change the level of the data of array, with the subset with this id.
+// 3.4.3.2 When order contains 2 parameters separated by a colon :, the FIRST
+// parameter is still the field checked for existence/value (same field used
+// to pick a .[value] subtemplate below), and the SECOND parameter is the
+// name of the subtemplate to call instead of reusing the field's own name —
+// useful when the field name itself is not a valid template id, or when you
+// just prefer a different template name. The second parameter does NOT select
+// a data level (that description in an earlier revision of this doc was
+// wrong/copied from the && reference element and never matched the actual
+// behavior); as in the 1-parameter form, the level only changes when the
+// field value is itself a data set (see above).
 //
 // Example based on previous array of Fred's data:
 //
@@ -856,4 +877,4 @@
 package xcore
 
 // VERSION is the actual version of the XCore library.
-const VERSION = "2.4.0"
+const VERSION = "2.5.0"

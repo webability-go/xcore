@@ -1,6 +1,7 @@
 package xcore
 
 import (
+	"container/list"
 	"sync"
 	"time"
 )
@@ -8,14 +9,16 @@ import (
 // XCacheEntry is the cache basic structure to save some data in memory.
 type XCacheEntry struct {
 	// The cache entry has a time to measure expiration if needed, or time of entry in cache:
-	// - ctime is the creation time (used to validate the object against its source).
+	// - ctime is the creation time (used to validate the object against its source). Never modified after creation.
 	ctime time.Time
 	// - rtime is the last read time (used to clean the cache: the less accessed objects are removed).
 	rtime time.Time
-	// - ttl is the max duration of object in cache (ctime + ttl > now = invalid)
+	// - ttl is the max duration of object in cache (ctime + ttl > now = invalid). Can be modified by SetTTL: always read/write it under the cache mutex.
 	ttl time.Duration
-	// The data as itself is an interface to whatever the user need to cache.
+	// The data as itself is an interface to whatever the user need to cache. Never modified after creation (Set always creates a new entry).
 	data interface{}
+	// elem is the position of the entry key into the pile (ordered by last read time).
+	elem *list.Element
 }
 
 // XCache is the main cache structure, that contains a collection of XCacheEntries and some metadata.
@@ -31,10 +34,11 @@ type XCache struct {
 	// Not available from outside for security, access of data is based on a mutex
 	// "mutex": The cache owns a mutex to lock access to data to read/write/delete/clean the data, to allow concurrency and multithreading of the cache.
 	mutex sync.RWMutex
-	// "pile": The pile keeps the "ordered by date of reading" object keys, so it's fast to clean the data.
+	// "items": The items are a map to cache entries, accessed by the key of entries.
 	items map[string]*XCacheEntry
-	// "items": The items are a map to cache entries, acceved by the key of entries.
-	pile []string
+	// "pile": The pile keeps the object keys ordered by date of reading (oldest first), so it's fast to clean the data.
+	// It is a doubly linked list: move, remove and clean of an entry are O(1).
+	pile *list.List
 }
 
 // NewXCache function will create a new XCache structure.
@@ -50,7 +54,31 @@ func NewXCache(id string, maxitems int, expire time.Duration) *XCache {
 		Validator: nil,
 		Expire:    expire,
 		items:     make(map[string]*XCacheEntry),
+		pile:      list.New(),
 	}
+}
+
+// mInit initializes the internal structures if the XCache has been created without NewXCache.
+// No lock into this func since it has been set by entry func already.
+func (c *XCache) mInit() {
+	if c.items == nil {
+		c.items = make(map[string]*XCacheEntry)
+	}
+	if c.pile == nil {
+		c.pile = list.New()
+	}
+}
+
+// isExpired returns true if an entry created at ctime, with its own ttl, is expired at now,
+// either by its own TTL or by the cache Expire duration.
+func (c *XCache) isExpired(ctime time.Time, ttl time.Duration, now time.Time) bool {
+	if ttl != 0 && ctime.Add(ttl).Before(now) {
+		return true
+	}
+	if c.Expire != 0 && ctime.Add(c.Expire).Before(now) {
+		return true
+	}
+	return false
 }
 
 // Set will set an entry in the cache.
@@ -60,54 +88,31 @@ func NewXCache(id string, maxitems int, expire time.Duration) *XCache {
 func (c *XCache) Set(key string, indata interface{}) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	// check if the entry already exists
-	_, ok := c.items[key]
-	c.items[key] = &XCacheEntry{ctime: time.Now(), rtime: time.Now(), data: indata}
-	if ok {
-		c.removeFromPile(key)
+	c.mInit()
+	// if the entry already exists, remove its old position from the pile
+	if old, ok := c.items[key]; ok {
+		c.pile.Remove(old.elem)
 	}
-	c.pile = append(c.pile, key)
+	now := time.Now()
+	x := &XCacheEntry{ctime: now, rtime: now, data: indata}
+	x.elem = c.pile.PushBack(key)
+	c.items[key] = x
 	if c.Maxitems > 0 && len(c.items) > c.Maxitems {
 		// We need a cleaning
 		c.mClean(10)
 	}
 }
 
-// Set will set a TTL on the entry in the cache.
+// SetTTL will set a TTL on the entry in the cache.
 // If the entry exists, just ads the TTL to the entry
 // If the entry does not exist, it does nothing
 // Returns nothing.
 func (c *XCache) SetTTL(key string, duration time.Duration) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	_, ok := c.items[key]
-	if ok {
-		c.items[key].ttl = duration
+	if x, ok := c.items[key]; ok {
+		x.ttl = duration
 	}
-}
-
-// removeFromPile will remove an entry key from the ordered pile.
-// No lock into this func since it has been set by entry func already
-func (c *XCache) removeFromPile(key string) {
-	// removes the key and append it to the end
-	for i, x := range c.pile {
-		if x == key {
-			if i == len(c.pile)-1 {
-				c.pile = c.pile[:i]
-			} else {
-				c.pile = append(c.pile[:i], c.pile[i+1:]...)
-			}
-			break
-		}
-	}
-}
-
-// mGet will get the entry of the cache.
-func (c *XCache) mGet(key string) (*XCacheEntry, bool) {
-	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-	x, ok := c.items[key]
-	return x, ok
 }
 
 // Get will get the value of an entry.
@@ -115,69 +120,84 @@ func (c *XCache) mGet(key string) (*XCacheEntry, bool) {
 // If the entry exists and is invalidated by time or validator function, then returns nil, true.
 // If the entry is good, return <value>, false.
 func (c *XCache) Get(key string) (interface{}, bool) {
-	if x, ok := c.mGet(key); ok {
-		// expired by TTL ?
-		if x.ttl != 0 {
-			if x.ctime.Add(x.ttl).Before(time.Now()) {
-				c.Del(key)
-				/*
-					c.mutex.Lock()
-					delete(c.items, key)
-					c.removeFromPile(key)
-					c.mutex.Unlock()
-				*/
-				return nil, true
-			}
-		}
-		if c.Validator != nil {
-			if b := c.Validator(key, x.ctime); !b {
-				c.Del(key)
-				return nil, true
-			}
-		}
-		// expired ?
-		if c.Expire != 0 {
-			if x.ctime.Add(c.Expire).Before(time.Now()) {
-				c.Del(key)
-				return nil, true
-			}
-		}
-		c.mutex.Lock()
-		x.rtime = time.Now()
-		c.removeFromPile(key)
-		c.pile = append(c.pile, key)
-		c.mutex.Unlock()
-		return x.data, false
+	// Read everything needed from the entry under the read lock: ttl can be modified concurrently by SetTTL.
+	c.mutex.RLock()
+	x, ok := c.items[key]
+	if !ok {
+		c.mutex.RUnlock()
+		return nil, false
 	}
-	return nil, false
+	ctime, ttl, data := x.ctime, x.ttl, x.data
+	c.mutex.RUnlock()
+
+	// expired by TTL or by cache Expire ?
+	now := time.Now()
+	if c.isExpired(ctime, ttl, now) {
+		c.delIfSame(key, x)
+		return nil, true
+	}
+	// The validator is called without any lock held: it can be slow.
+	if c.Validator != nil {
+		if b := c.Validator(key, ctime); !b {
+			c.delIfSame(key, x)
+			return nil, true
+		}
+	}
+
+	// Refresh the read position, only if the entry is still the one we read:
+	// another goroutine may have deleted or replaced it in the meantime.
+	c.mutex.Lock()
+	if cur, ok := c.items[key]; ok && cur == x {
+		x.rtime = now
+		c.pile.MoveToBack(x.elem)
+	}
+	c.mutex.Unlock()
+	return data, false
+}
+
+// delIfSame will delete the entry of the cache only if it is still the same entry x.
+// It is used when an entry read without the lock is found invalid: if another goroutine
+// has replaced it meanwhile with a Set, the new (valid) entry must not be deleted.
+// Returns true if the entry has been deleted.
+func (c *XCache) delIfSame(key string, x *XCacheEntry) bool {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if cur, ok := c.items[key]; ok && cur == x {
+		delete(c.items, key)
+		c.pile.Remove(x.elem)
+		return true
+	}
+	return false
 }
 
 // Del will delete the entry of the cache if it exists.
 func (c *XCache) Del(key string) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	delete(c.items, key)
-	// we should check if the entry exists before trying to removing
-	c.removeFromPile(key)
+	if x, ok := c.items[key]; ok {
+		delete(c.items, key)
+		c.pile.Remove(x.elem)
+	}
 }
 
 // Count will return the quantity of entries in the cache.
 func (c *XCache) Count() int {
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
-	x := len(c.items)
-	return x
+	return len(c.items)
 }
 
 // mClean will delete expired entries and free items until perc% of the current
 // cache size has been removed in total. It does not set locks; the caller must do it.
 // perc = 0 to 100 (percentage to clean).
-// Expired entries are removed first and count toward the perc% target: only the
-// remaining difference (target - expired) is taken from the oldest entries. If
-// expiration alone already reaches the target, no extra (valid) entry is removed.
+// Expired entries (by the cache Expire duration or by their own TTL) are removed first
+// and count toward the perc% target: only the remaining difference (target - expired)
+// is taken from the oldest read entries. If expiration alone already reaches the target,
+// no extra (valid) entry is removed.
 // Returns the total quantity of removed entries (expired + oldest).
 // It Will **not** verify the cache against its source (if Validator is set). If you want to scan that, use the Verify function.
 func (c *XCache) mClean(perc int) int {
+	c.mInit()
 	now := time.Now()
 	// target is the total amount to remove, as perc% of the current cache size.
 	// Expired entries removed below count toward this same target (they are not
@@ -186,39 +206,25 @@ func (c *XCache) mClean(perc int) int {
 
 	removed := 0
 	// 1. clean all expired items first; they count toward the target
-	if c.Expire != 0 {
-		for k, x := range c.items {
-			if x.ctime.Add(c.Expire).Before(now) {
-				delete(c.items, k)
-				removed++
-			}
-		}
-		// keep the pile in sync: drop keys that no longer exist, preserve order
-		if removed > 0 {
-			np := c.pile[:0]
-			for _, k := range c.pile {
-				if _, ok := c.items[k]; ok {
-					np = append(np, k)
-				}
-			}
-			c.pile = np
+	// (deleting from a map while ranging over it is safe in Go)
+	for k, x := range c.items {
+		if c.isExpired(x.ctime, x.ttl, now) {
+			delete(c.items, k)
+			c.pile.Remove(x.elem)
+			removed++
 		}
 	}
 
-	// 2. only remove what is still missing to reach the target.
-	// If expiration already removed as much (or more) than the target, stop here.
-	num := target - removed
-	if num < 0 {
-		num = 0
-	}
-	if num > len(c.pile) {
-		num = len(c.pile)
-	}
-	for j := 0; j < num; j++ {
-		delete(c.items, c.pile[j])
+	// 2. only remove what is still missing to reach the target, oldest read first.
+	for num := target - removed; num > 0; num-- {
+		front := c.pile.Front()
+		if front == nil {
+			break
+		}
+		c.pile.Remove(front)
+		delete(c.items, front.Value.(string))
 		removed++
 	}
-	c.pile = c.pile[num:]
 	return removed
 }
 
@@ -241,16 +247,19 @@ func (c *XCache) Verify() int {
 	// 2. If there is a validator, verifies anything
 	// Take a snapshot of the cache to avoid to lock it during the whole process, since the validator can be very long and cpu intensive. We will just lock it to delete the invalid entries.
 	if c.Validator != nil {
-		snapshot := make(map[string]*XCacheEntry)
 		c.mutex.RLock()
+		snapshot := make(map[string]*XCacheEntry, len(c.items))
 		for k, v := range c.items {
 			snapshot[k] = v
 		}
 		c.mutex.RUnlock()
 		for k, x := range snapshot {
+			// ctime is never modified after creation: safe to read without lock
 			if b := c.Validator(k, x.ctime); !b {
-				c.Del(k)
-				i++
+				// only delete the entry we validated, not a new one Set meanwhile
+				if c.delIfSame(k, x) {
+					i++
+				}
 			}
 		}
 	}
@@ -262,7 +271,6 @@ func (c *XCache) Verify() int {
 func (c *XCache) Flush() {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	// how to really deletes the data ? ( to free memory)
 	c.items = make(map[string]*XCacheEntry)
-	c.pile = []string{}
+	c.pile = list.New()
 }

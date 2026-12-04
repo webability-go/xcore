@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"log"
 	"net/url"
 	"os"
 	"regexp"
@@ -170,23 +171,38 @@ func (t *XTemplate) LoadString(data string) error {
 	return t.compile(data)
 }
 
+// templateCodex is the metalanguage parser of the templates.
+// It is compiled only once for the whole package (a compiled regexp is safe for
+// concurrent use), not on every LoadString/LoadFile.
+var templateCodex = regexp.MustCompile(
+	`(?s)` +
+		`(%)--(.*?)--%(\n|\r|\r\n|\n\r)?` +
+		`|(#)#([a-zA-Z0-9-_\.]+?)##` +
+		`|(&)&([a-zA-Z0-9-_\=\>\:\|\.]+?)&&` +
+		`|(@)@([a-zA-Z0-9-_\=\>\:\|\.]+?)@@` +
+		`|(\?)\?([a-zA-Z0-9-_\=\>\:\|\.]+?)\?\?` +
+		`|(\!)\!([a-zA-Z0-9-_\=\>\:\|\.]+?)\!\!` +
+		`|(\{)\{([a-zA-Z0-9-_\=\>\:\|\.]+?)\}\}` +
+		`|\[\[(\])\](\n|\r|\r\n|\n\r)?` +
+		`|(\[)\[([a-z0-9\|\.\-_]+?)\]\](\n|\r|\r\n|\n\r)?`)
+
 // compile will interprete the template code into objects
 func (t *XTemplate) compile(data string) error {
-	code :=
-		`(?s)` +
-			`(%)--(.*?)--%(\n|\r|\r\n|\n\r)?` +
-			`|(#)#([a-zA-Z0-9-_\.]+?)##` +
-			`|(&)&([a-zA-Z0-9-_\=\>\:\|\.]+?)&&` +
-			`|(@)@([a-zA-Z0-9-_\=\>\:\|\.]+?)@@` +
-			`|(\?)\?([a-zA-Z0-9-_\=\>\:\|\.]+?)\?\?` +
-			`|(\!)\!([a-zA-Z0-9-_\=\>\:\|\.]+?)\!\!` +
-			`|(\{)\{([a-zA-Z0-9-_\=\>\:\|\.]+?)\}\}` +
-			`|\[\[(\])\](\n|\r|\r\n|\n\r)?` +
-			`|(\[)\[([a-z0-9\|\.\-_]+?)\]\](\n|\r|\r\n|\n\r)?`
-
-	codex := regexp.MustCompile(code)
-	indexes := codex.FindAllStringIndex(data, -1)
-	matches := codex.FindAllStringSubmatch(data, -1)
+	// One single pass gives both the positions and the submatches
+	// (index pairs: [0:2] full match, [2n:2n+2] group n; -1 = group not matched).
+	locs := templateCodex.FindAllStringSubmatchIndex(data, -1)
+	indexes := make([][]int, len(locs))
+	matches := make([][]string, len(locs))
+	for i, loc := range locs {
+		indexes[i] = loc[0:2]
+		m := make([]string, len(loc)/2)
+		for g := range m {
+			if loc[2*g] >= 0 {
+				m[g] = data[loc[2*g]:loc[2*g+1]]
+			}
+		}
+		matches[i] = m
+	}
 
 	var compiled XTemplateData
 	pointer := 0
@@ -216,6 +232,12 @@ func (t *XTemplate) compile(data string) error {
 		} else if matches[i][14] == "{" {
 			param.ParamType = MetaVariable
 			param.Data = matches[i][15]
+			// An unknown output filter is not a compile error (existing templates
+			// must keep loading), but it is never silent: the value will be
+			// injected raw, so it is reported once, at load time.
+			if _, filter := splitFilter(param.Data); !isKnownOutputFilter(filter) {
+				log.Printf("xcore.XTemplate: unknown output filter %q in {{%s}}, value will be injected raw (known filters: html, js, url, urlquery, raw)", filter, param.Data)
+			}
 		} else if matches[i][18] == "[" {
 			param.ParamType = MetaTemplateStart
 			param.Data = matches[i][19]
@@ -329,18 +351,26 @@ func (t *XTemplate) getTemplateSafe(name string, depth int) *XTemplate {
 // Execute will inject the Data into the template and return the final string.
 // If the template Root has not been compiled, Execute returns an empty string.
 // Use ExecuteSafe to distinguish a genuine empty output from a compilation error (fix 3.9).
+// Any error reported by ExecuteSafe is written to the standard log (never discarded);
+// the (possibly partial) output is still returned.
 func (t *XTemplate) Execute(data XDatasetDef) string {
-	result, _ := t.ExecuteSafe(data)
+	result, err := t.ExecuteSafe(data)
+	if err != nil {
+		log.Printf("xcore.XTemplate.Execute: %v", err)
+	}
 	return result
 }
 
 // ExecuteSafe will inject the Data into the template and return the final string
-// together with any error. An error is returned only when the template Root has not
-// been compiled (fix 3.9).
+// together with any error. An error is returned when the template Root has not
+// been compiled (fix 3.9), or when the sub-template nesting goes deeper than
+// maxTemplateDepth (recursive or mutually-referencing templates). In the latter case
+// the output built so far is also returned (the too-deep part is left empty).
 func (t *XTemplate) ExecuteSafe(data XDatasetDef) (string, error) {
 	if t.Root == nil {
 		return "", errors.New("xcore.XTemplate.ExecuteSafe: template Root has not been compiled")
 	}
+	var err error
 	if data != nil {
 		var language *XLanguage
 		lang, _ := data.Get("#")
@@ -349,17 +379,28 @@ func (t *XTemplate) ExecuteSafe(data XDatasetDef) (string, error) {
 		}
 		stack := &XDatasetCollection{}
 		stack.Push(data)
-		return t.injectorDepth(stack, language, 0), nil
+		result := t.injectorDepth(stack, language, 0, &err)
+		return result, err
 	}
-	return t.injectorDepth(nil, nil, 0), nil
+	result := t.injectorDepth(nil, nil, 0, &err)
+	return result, err
 }
 
 // injectorDepth is the main injection engine with depth tracking (fix 3.2).
-func (t *XTemplate) injectorDepth(datacol XDatasetCollectionDef, language *XLanguage, depth int) string {
+// errp receives the first error found during the injection (the injection goes on
+// with the rest of the template so the output stays as complete as possible).
+func (t *XTemplate) injectorDepth(datacol XDatasetCollectionDef, language *XLanguage, depth int, errp *error) string {
 	if t.Root == nil {
 		return ""
 	}
 	if depth > maxTemplateDepth {
+		if *errp == nil {
+			where := ""
+			if t.Name != "" {
+				where = fmt.Sprintf(" at template %q", t.Name)
+			}
+			*errp = fmt.Errorf("xcore.XTemplate: sub-template nesting deeper than %d levels (recursive template?)%s", maxTemplateDepth, where)
+		}
 		return ""
 	}
 	var injected []string
@@ -381,14 +422,19 @@ func (t *XTemplate) injectorDepth(datacol XDatasetCollectionDef, language *XLang
 			if len(xid) == 3 {
 				field := xid[1]
 				prefix := xid[2]
-				value, _ := datacol.GetDataString(field)
+				// datacol is nil when Execute(nil) is called: there is no data,
+				// so the field value is empty and only the prefix template applies.
+				value := ""
+				if datacol != nil {
+					value, _ = datacol.GetDataString(field)
+				}
 				subt := t.GetTemplate(prefix + value)
 				if subt != nil {
-					injected = append(injected, subt.injectorDepth(datacol, language, depth+1))
+					injected = append(injected, subt.injectorDepth(datacol, language, depth+1, errp))
 				} else {
 					subt = t.GetTemplate(prefix)
 					if subt != nil {
-						injected = append(injected, subt.injectorDepth(datacol, language, depth+1))
+						injected = append(injected, subt.injectorDepth(datacol, language, depth+1, errp))
 					}
 				}
 			} else {
@@ -399,7 +445,8 @@ func (t *XTemplate) injectorDepth(datacol XDatasetCollectionDef, language *XLang
 				subt := t.GetTemplate(template)
 				if subt != nil {
 					withds := false
-					if len(xid) == 2 {
+					// datacol is nil when Execute(nil) is called: no dataset to push.
+					if len(xid) == 2 && datacol != nil {
 						dcl, _ := datacol.GetData(xid[1])
 						ds, ok := dcl.(XDatasetDef)
 						if ok {
@@ -407,7 +454,7 @@ func (t *XTemplate) injectorDepth(datacol XDatasetCollectionDef, language *XLang
 							datacol.Push(ds)
 						}
 					}
-					injected = append(injected, subt.injectorDepth(datacol, language, depth+1))
+					injected = append(injected, subt.injectorDepth(datacol, language, depth+1, errp))
 					if withds {
 						datacol.Pop()
 					}
@@ -452,9 +499,17 @@ func (t *XTemplate) injectorDepth(datacol XDatasetCollectionDef, language *XLang
 						if !ok || dcl == nil {
 							continue
 						}
-						dcl.Set(".counter", i+1)
+						// .counter goes into its own small overlay layer pushed on top
+						// of the element, instead of being written into the element
+						// itself: the caller's data is never mutated, so the same data
+						// (shared, cached) can be executed concurrently without a
+						// "concurrent map writes" fatal error. GetData searches the
+						// stack from the top, so {{.counter}} resolves to the overlay
+						// and every other field falls through to the element.
 						datacol.Push(dcl)
-						injected = append(injected, tmp.injectorDepth(datacol, language, depth+1))
+						datacol.Push(&XDataset{".counter": i + 1})
+						injected = append(injected, tmp.injectorDepth(datacol, language, depth+1, errp))
+						datacol.Pop()
 						datacol.Pop()
 					}
 				} else {
@@ -462,7 +517,7 @@ func (t *XTemplate) injectorDepth(datacol XDatasetCollectionDef, language *XLang
 					if tmp == nil {
 						tmp = subt
 					}
-					injected = append(injected, tmp.injectorDepth(datacol, language, depth+1))
+					injected = append(injected, tmp.injectorDepth(datacol, language, depth+1, errp))
 				}
 			}
 
@@ -482,7 +537,19 @@ func (t *XTemplate) injectorDepth(datacol XDatasetCollectionDef, language *XLang
 				withds := false
 				svalue := ""
 				ds, ok := value.(XDatasetDef)
-				if ok {
+				if b, isbool := value.(bool); isbool && !b {
+					// A boolean false is a false condition: render [id.false] if
+					// the author defined it, else [id.none], else nothing. It never
+					// falls back to the true-case template [id] (before v2.5.0 it did,
+					// because "false" was handled like any other non-empty value).
+					tmp := t.GetTemplate(subtemplateid + ".false")
+					if tmp == nil {
+						tmp = t.GetTemplate(subtemplateid + ".none")
+					}
+					if tmp != nil {
+						injected = append(injected, tmp.injectorDepth(datacol, language, depth+1, errp))
+					}
+				} else if ok {
 					withds = true
 					datacol.Push(ds)
 					svalue = "array"
@@ -494,20 +561,31 @@ func (t *XTemplate) injectorDepth(datacol XDatasetCollectionDef, language *XLang
 					if tmp != nil {
 						subt = tmp
 					}
-					injected = append(injected, subt.injectorDepth(datacol, language, depth+1))
+					injected = append(injected, subt.injectorDepth(datacol, language, depth+1, errp))
 				}
 				if withds {
 					datacol.Pop()
 				}
 			}
-			// value absent or empty: use .none; bug fix: use tmp not subt
+			// value absent or empty: render subtemplateid+".none" if the
+			// template author defined one; otherwise render nothing.
+			//
+			// Bug fixed 2026-08-22: this used to fall back to "subt" (the
+			// TRUE-case template) whenever no ".none" was found, i.e.
+			// "if tmp == nil { tmp = subt }". That made ??field:template??
+			// render the true-case content UNCONDITIONALLY for any caller
+			// that didn't bother defining a ".none" — the condition was
+			// silently inert. Every ??/@@ author on top of this library
+			// learned to always define an explicit (even empty) ".none" as
+			// a defensive workaround; the one place that forgot rendered a
+			// "structure locked" banner on an unlocked structure (Synoikia,
+			// consola/edificios/administrar). Correct behavior: absent
+			// ".none" means empty output, exactly like {{field}} on a
+			// missing field and like @@collection@@ with no ".none" on an
+			// empty collection (see TestMetaLoopEmptyNoNone).
 			if value == nil || fmt.Sprint(value) == "" {
-				tmp := t.GetTemplate(subtemplateid + ".none")
-				if tmp == nil {
-					tmp = subt
-				}
-				if tmp != nil {
-					injected = append(injected, tmp.injectorDepth(datacol, language, depth+1))
+				if tmp := t.GetTemplate(subtemplateid + ".none"); tmp != nil {
+					injected = append(injected, tmp.injectorDepth(datacol, language, depth+1, errp))
 				}
 			}
 
@@ -596,6 +674,7 @@ func splitFilter(data string) (fieldPath, filter string) {
 // applyOutputFilter applies the named output filter to value.
 // Supported filters: "html", "js", "url" / "urlquery", "raw" / "" (no-op).
 func applyOutputFilter(value, filter string) string {
+	// keep in sync with isKnownOutputFilter
 	switch filter {
 	case "html":
 		return html.EscapeString(value)
@@ -606,6 +685,16 @@ func applyOutputFilter(value, filter string) string {
 	default:
 		return value
 	}
+}
+
+// isKnownOutputFilter reports whether filter is one of the filters handled by
+// applyOutputFilter ("" means no filter). Any other filter injects the value raw.
+func isKnownOutputFilter(filter string) bool {
+	switch filter {
+	case "", "raw", "html", "js", "url", "urlquery":
+		return true
+	}
+	return false
 }
 
 // escapeJS escapes s for safe embedding inside a JavaScript string literal.
@@ -635,10 +724,10 @@ func escapeJS(s string) string {
 			b.WriteString(`\x3E`)
 		case '&':
 			b.WriteString(`\x26`)
-		case ' ': // Unicode line separator
-			b.WriteString(` `)
-		case ' ': // Unicode paragraph separator
-			b.WriteString(` `)
+		case '\u2028': // Unicode line separator: emitted as the 6-char escape \u2028
+			b.WriteString(`\u2028`)
+		case '\u2029': // Unicode paragraph separator: emitted as the 6-char escape \u2029
+			b.WriteString(`\u2029`)
 		default:
 			b.WriteRune(r)
 		}

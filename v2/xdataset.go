@@ -138,56 +138,11 @@ func (d *XDataset) GetString(key string) (string, bool) {
 
 // GetBool will read the value of the key variable as a boolean cast type
 // If the value is int, float, it will be convert with the rule 0: false, != 0: true
+// If the value is a time, it will be false for the zero time, true otherwise
 // If the value is anything else and it exists, it will return true if it's not nil
 func (d *XDataset) GetBool(key string) (bool, bool) {
 	if val, ok := d.Get(key); ok {
-		if val2, ok2 := val.(bool); ok2 {
-			return val2, true
-		}
-		if val2, ok2 := val.(time.Time); ok2 {
-			return !val2.Equal(time.Time{}), true
-		}
-		if val2, ok2 := val.(int); ok2 {
-			return val2 != 0, true
-		}
-		if val2, ok2 := val.(int8); ok2 {
-			return val2 != 0, true
-		}
-		if val2, ok2 := val.(int16); ok2 {
-			return val2 != 0, true
-		}
-		if val2, ok2 := val.(int32); ok2 {
-			return val2 != 0, true
-		}
-		if val2, ok2 := val.(int64); ok2 {
-			return val2 != 0, true
-		}
-		if val2, ok2 := val.(uint); ok2 {
-			return val2 != 0, true
-		}
-		if val2, ok2 := val.(uint8); ok2 {
-			return val2 != 0, true
-		}
-		if val2, ok2 := val.(uint16); ok2 {
-			return val2 != 0, true
-		}
-		if val2, ok2 := val.(uint32); ok2 {
-			return val2 != 0, true
-		}
-		if val2, ok2 := val.(uint64); ok2 {
-			return val2 != 0, true
-		}
-		// byte is alias of uint8, no need for it
-		//		if val2, ok2 := val.(byte); ok2 {
-		//			return val2 != 0, true
-		//		}
-		if val2, ok2 := val.(float32); ok2 {
-			return val2 != 0, true
-		}
-		if val2, ok2 := val.(float64); ok2 {
-			return val2 != 0, true
-		}
-		return val != nil, true
+		return toBool(val), true
 	}
 	return false, false
 }
@@ -195,117 +150,20 @@ func (d *XDataset) GetBool(key string) (bool, bool) {
 // GetInt will read the value of the key variable as an integer cast type
 // If the value is bool, will return 0/1
 // If the value is float, will return integer part of value
+// If the value is a time, will return the unix timestamp (0 for the zero time)
 func (d *XDataset) GetInt(key string) (int, bool) {
 	if val, ok := d.Get(key); ok {
-		if val2, ok2 := val.(bool); ok2 {
-			if val2 {
-				return 1, true
-			}
-			return 0, true
-		}
-		if val2, ok2 := val.(int); ok2 {
-			return val2, true
-		}
-		if val2, ok2 := val.(int8); ok2 {
-			return int(val2), true
-		}
-		if val2, ok2 := val.(int16); ok2 {
-			return int(val2), true
-		}
-		if val2, ok2 := val.(int32); ok2 {
-			return int(val2), true
-		}
-		if val2, ok2 := val.(int64); ok2 {
-			return int(val2), true
-		}
-		if val2, ok2 := val.(uint); ok2 {
-			return int(val2), true
-		}
-		if val2, ok2 := val.(uint8); ok2 {
-			return int(val2), true
-		}
-		if val2, ok2 := val.(uint16); ok2 {
-			return int(val2), true
-		}
-		if val2, ok2 := val.(uint32); ok2 {
-			return int(val2), true
-		}
-		if val2, ok2 := val.(uint64); ok2 {
-			return int(val2), true
-		}
-		//		if val2, ok2 := val.(byte); ok2 {
-		//			return int(val2), true
-		//		}
-		if val2, ok2 := val.(float32); ok2 {
-			return int(val2), true
-		}
-		if val2, ok2 := val.(float64); ok2 {
-			return int(val2), true
-		}
-		if val2, ok2 := val.(time.Time); ok2 {
-			if val2.Equal(time.Time{}) {
-				return 0, true
-			}
-			return int(val2.Unix()), true
-		}
+		return toInt(val)
 	}
 	return 0, false
 }
 
 // GetFloat will read the value of the key variable as a float64 cast type
+// If the value is bool, will return 0.0/1.0
+// If the value is a time, will return the unix timestamp (0 for the zero time)
 func (d *XDataset) GetFloat(key string) (float64, bool) {
 	if val, ok := d.Get(key); ok {
-		if val2, ok2 := val.(bool); ok2 {
-			if val2 {
-				return 1.0, true
-			}
-			return 0.0, true
-		}
-		if val2, ok2 := val.(int); ok2 {
-			return float64(val2), true
-		}
-		if val2, ok2 := val.(int8); ok2 {
-			return float64(val2), true
-		}
-		if val2, ok2 := val.(int16); ok2 {
-			return float64(val2), true
-		}
-		if val2, ok2 := val.(int32); ok2 {
-			return float64(val2), true
-		}
-		if val2, ok2 := val.(int64); ok2 {
-			return float64(val2), true
-		}
-		if val2, ok2 := val.(uint); ok2 {
-			return float64(val2), true
-		}
-		if val2, ok2 := val.(uint8); ok2 {
-			return float64(val2), true
-		}
-		if val2, ok2 := val.(uint16); ok2 {
-			return float64(val2), true
-		}
-		if val2, ok2 := val.(uint32); ok2 {
-			return float64(val2), true
-		}
-		if val2, ok2 := val.(uint64); ok2 {
-			return float64(val2), true
-		}
-		//		if val2, ok2 := val.(byte); ok2 {
-		//			return float64(val2), true
-		//		}
-		if val2, ok2 := val.(float32); ok2 {
-			return float64(val2), true
-		}
-		if val2, ok2 := val.(float64); ok2 {
-			return val2, true
-		}
-		if val2, ok2 := val.(time.Time); ok2 {
-			if val2.Equal(time.Time{}) {
-				return 0, true
-			}
-			return float64(val2.Unix()), true
-		}
+		return toFloat(val)
 	}
 	return 0.0, false
 }
@@ -398,4 +256,134 @@ func (d *XDataset) Clone() XDatasetDef {
 		cloned.Set(id, clonedval)
 	}
 	return cloned
+}
+
+// =====================
+// Shared conversions
+// =====================
+// toBool, toInt and toFloat are the single conversion rules used by XDataset
+// (GetBool, GetInt, GetFloat) and by both collections (GetDataBool, GetDataInt,
+// GetDataFloat), so a value converts the same way wherever it is read.
+
+// toBool converts an existing value to bool:
+// bool as is, numbers: 0 = false, != 0 = true, time: zero time = false,
+// anything else: true if not nil.
+func toBool(val interface{}) bool {
+	switch v := val.(type) {
+	case bool:
+		return v
+	case time.Time:
+		return !v.Equal(time.Time{})
+	case int:
+		return v != 0
+	case int8:
+		return v != 0
+	case int16:
+		return v != 0
+	case int32:
+		return v != 0
+	case int64:
+		return v != 0
+	case uint:
+		return v != 0
+	case uint8: // byte is an alias of uint8
+		return v != 0
+	case uint16:
+		return v != 0
+	case uint32:
+		return v != 0
+	case uint64:
+		return v != 0
+	case float32:
+		return v != 0
+	case float64:
+		return v != 0
+	}
+	return val != nil
+}
+
+// toInt converts a value to int:
+// bool: 0/1, integers as is, floats: integer part, time: unix timestamp (0 for zero time).
+// Returns false if the value cannot be converted.
+func toInt(val interface{}) (int, bool) {
+	switch v := val.(type) {
+	case bool:
+		if v {
+			return 1, true
+		}
+		return 0, true
+	case int:
+		return v, true
+	case int8:
+		return int(v), true
+	case int16:
+		return int(v), true
+	case int32:
+		return int(v), true
+	case int64:
+		return int(v), true
+	case uint:
+		return int(v), true
+	case uint8:
+		return int(v), true
+	case uint16:
+		return int(v), true
+	case uint32:
+		return int(v), true
+	case uint64:
+		return int(v), true
+	case float32:
+		return int(v), true
+	case float64:
+		return int(v), true
+	case time.Time:
+		if v.Equal(time.Time{}) {
+			return 0, true
+		}
+		return int(v.Unix()), true
+	}
+	return 0, false
+}
+
+// toFloat converts a value to float64:
+// bool: 0.0/1.0, numbers as float64, time: unix timestamp (0 for zero time).
+// Returns false if the value cannot be converted.
+func toFloat(val interface{}) (float64, bool) {
+	switch v := val.(type) {
+	case bool:
+		if v {
+			return 1.0, true
+		}
+		return 0.0, true
+	case int:
+		return float64(v), true
+	case int8:
+		return float64(v), true
+	case int16:
+		return float64(v), true
+	case int32:
+		return float64(v), true
+	case int64:
+		return float64(v), true
+	case uint:
+		return float64(v), true
+	case uint8:
+		return float64(v), true
+	case uint16:
+		return float64(v), true
+	case uint32:
+		return float64(v), true
+	case uint64:
+		return float64(v), true
+	case float32:
+		return float64(v), true
+	case float64:
+		return v, true
+	case time.Time:
+		if v.Equal(time.Time{}) {
+			return 0, true
+		}
+		return float64(v.Unix()), true
+	}
+	return 0.0, false
 }

@@ -108,31 +108,28 @@ func (d *XDatasetCollection) GetDataString(key string) (string, bool) {
 }
 
 // GetDataBool will retrieve the first available data identified by key from the collection ordered by index and return it as a boolean
+// The value is converted with the same rules as XDataset.GetBool.
 func (d *XDatasetCollection) GetDataBool(key string) (bool, bool) {
 	if val, ok := d.GetData(key); ok {
-		if val2, ok2 := val.(bool); ok2 {
-			return val2, true
-		}
+		return toBool(val), true
 	}
 	return false, false
 }
 
 // GetDataInt will retrieve the first available data identified by key from the collection ordered by index and return it as an integer
+// The value is converted with the same rules as XDataset.GetInt.
 func (d *XDatasetCollection) GetDataInt(key string) (int, bool) {
 	if val, ok := d.GetData(key); ok {
-		if val2, ok2 := val.(int); ok2 {
-			return val2, true
-		}
+		return toInt(val)
 	}
 	return 0, false
 }
 
 // GetDataFloat will retrieve the first available data identified by key from the collection ordered by index and return it as a float
+// The value is converted with the same rules as XDataset.GetFloat.
 func (d *XDatasetCollection) GetDataFloat(key string) (float64, bool) {
 	if val, ok := d.GetData(key); ok {
-		if val2, ok2 := val.(float64); ok2 {
-			return val2, true
-		}
+		return toFloat(val)
 	}
 	return 0, false
 }
